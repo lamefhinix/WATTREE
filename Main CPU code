@@ -1,0 +1,302 @@
+/*
+  Wattree - MAIN UNIT (ESP32-S3)
+  ------------------------------
+  Job: listen for Bluetooth (BLE) signals from the small plant boxes and
+       switch the 12 V pump through a logic-level MOSFET.
+
+  How it works
+  - Each plant box (ESP32-C3) broadcasts a small BLE advertising packet
+    with its ID and whether its soil is dry.
+  - This unit scans nonstop, remembers the latest status of every box,
+    and runs the pump while at least one box says "dry".
+  - Safety: the pump stops if the boxes go quiet, never runs longer than
+    MAX_RUN_MS in one go, and then waits LOCKOUT_MS (empty tank / stuck valve).
+
+  Packet format the boxes must broadcast (BLE manufacturer data, 7 bytes):
+    [0] 0xFF     company ID low byte  (0xFFFF = test / unassigned)
+    [1] 0xFF     company ID high byte
+    [2] 'W'      magic
+    [3] 'T'      magic
+    [4] box ID   1..5
+    [5] state    1 = soil OK, 2 = soil DRY   (never 0, on purpose)
+    [6] moisture 0..100 %  (info only, optional)
+
+  Wiring
+    GPIO4 --[100 ohm]--> MOSFET gate (logic-level, e.g. IRLZ44N)
+    10k resistor from gate to GND (keeps the pump off while booting)
+    Pump between +12 V and MOSFET drain, MOSFET source to GND
+    Flyback diode across the pump (stripe/cathode on the +12 V side)
+
+  Arduino IDE: board "ESP32S3 Dev Module", uses the built-in ESP32 BLE library.
+  If the sketch is too big, set Tools > Partition Scheme > "Huge APP".
+*/
+
+#include <Arduino.h>
+
+// ---------- Feature switches ----------
+#define ENABLE_BLE          1   // set 0 if your simulator has no Bluetooth
+#define ENABLE_TEST_BUTTON  0   // set 1: a button on TEST_BUTTON_PIN acts like box 1 saying "dry"
+
+#if ENABLE_BLE
+  #include <BLEDevice.h>
+  #include <BLEScan.h>
+  #include <BLEAdvertisedDevice.h>
+#endif
+
+// ---------- Pins ----------
+const uint8_t PUMP_PIN        = 4;   // to MOSFET gate
+const uint8_t TEST_BUTTON_PIN = 5;   // button to GND (internal pull-up)
+
+// ---------- Settings (all times in milliseconds) ----------
+const uint8_t  MAX_BOXES           = 5;
+const uint32_t SIGNAL_TIMEOUT_MS   = 15000;   // box ignored if not heard for this long
+const uint32_t PUMP_START_DELAY_MS = 1500;    // wait after "dry" so the valve can open first
+const uint32_t PUMP_STOP_DELAY_MS  = 3000;    // keep pumping briefly after the last "dry" ends
+const uint32_t MIN_OFF_MS          = 5000;    // minimum rest between pump runs
+const uint32_t MAX_RUN_MS          = 60000;   // longest single pump run
+const uint32_t LOCKOUT_MS          = 300000;  // pause after hitting MAX_RUN_MS
+const uint32_t STATUS_PRINT_MS     = 2000;
+
+// ---------- Box status ----------
+struct BoxState {
+  bool     seen;
+  bool     dry;
+  uint8_t  moisture;
+  uint32_t lastSeenMs;
+};
+
+BoxState     boxes[MAX_BOXES + 1];          // index = box ID (1..5), slot 0 unused
+portMUX_TYPE boxMux = portMUX_INITIALIZER_UNLOCKED;
+
+// ---------- Pump state ----------
+enum PumpState { PUMP_IDLE, PUMP_RUNNING, PUMP_LOCKOUT };
+
+PumpState pumpState        = PUMP_IDLE;
+bool      demandActive     = false;
+uint32_t  demandSinceMs    = 0;
+bool      demandLostActive = false;
+uint32_t  demandLostMs     = 0;
+uint32_t  pumpOnMs         = 0;
+uint32_t  lastPumpOffMs    = 0;
+uint32_t  lockoutUntilMs   = 0;
+uint32_t  lastStatusMs     = 0;
+
+#if ENABLE_BLE
+BLEScan* pBLEScan = nullptr;
+#endif
+
+// =====================================================================
+//  Box status helpers
+// =====================================================================
+void updateBox(uint8_t id, bool dry, uint8_t moisture) {
+  if (id < 1 || id > MAX_BOXES) return;
+  uint32_t now = millis();
+  portENTER_CRITICAL(&boxMux);
+  boxes[id].seen       = true;
+  boxes[id].dry        = dry;
+  boxes[id].moisture   = moisture;
+  boxes[id].lastSeenMs = now;
+  portEXIT_CRITICAL(&boxMux);
+}
+
+// True if at least one box recently reported "dry".
+bool anyBoxNeedsWater() {
+  bool need = false;
+  portENTER_CRITICAL(&boxMux);
+  uint32_t now = millis();
+  for (uint8_t i = 1; i <= MAX_BOXES; i++) {
+    bool fresh = (int32_t)(now - boxes[i].lastSeenMs) < (int32_t)SIGNAL_TIMEOUT_MS;
+    if (boxes[i].seen && boxes[i].dry && fresh) {
+      need = true;
+      break;
+    }
+  }
+  portEXIT_CRITICAL(&boxMux);
+  return need;
+}
+
+// =====================================================================
+//  Bluetooth receive
+// =====================================================================
+#if ENABLE_BLE
+void handlePacket(const uint8_t* d, size_t len) {
+  if (len < 6) return;
+  if (d[0] != 0xFF || d[1] != 0xFF || d[2] != 'W' || d[3] != 'T') return;
+
+  uint8_t id    = d[4];
+  uint8_t state = d[5];
+  if (state != 1 && state != 2) return;
+
+  uint8_t moisture = (len >= 7) ? d[6] : 255;   // 255 = unknown
+  updateBox(id, state == 2, moisture);
+}
+
+class BoxScanCallbacks : public BLEAdvertisedDeviceCallbacks {
+  void onResult(BLEAdvertisedDevice advertisedDevice) {
+    if (!advertisedDevice.haveManufacturerData()) return;
+    auto md = advertisedDevice.getManufacturerData();
+    handlePacket((const uint8_t*)md.c_str(), md.length());
+  }
+};
+
+BoxScanCallbacks scanCallbacks;
+#endif
+
+// =====================================================================
+//  Test button (for simulators without Bluetooth)
+// =====================================================================
+#if ENABLE_TEST_BUTTON
+void readTestButton() {
+  bool pressed = (digitalRead(TEST_BUTTON_PIN) == LOW);
+  updateBox(1, pressed, pressed ? 20 : 70);
+}
+#endif
+
+// =====================================================================
+//  Pump control
+// =====================================================================
+void pumpOn(uint32_t now) {
+  digitalWrite(PUMP_PIN, HIGH);
+  pumpState        = PUMP_RUNNING;
+  pumpOnMs         = now;
+  demandLostActive = false;
+  Serial.println(">>> PUMP ON");
+}
+
+void pumpOff(uint32_t now, PumpState nextState) {
+  digitalWrite(PUMP_PIN, LOW);
+  pumpState     = nextState;
+  lastPumpOffMs = now;
+  demandActive  = false;
+  Serial.println(">>> PUMP OFF");
+}
+
+void updatePump() {
+  uint32_t now    = millis();
+  bool     demand = anyBoxNeedsWater();
+
+  switch (pumpState) {
+
+    case PUMP_IDLE:
+      if (demand) {
+        if (!demandActive) {
+          demandActive  = true;
+          demandSinceMs = now;
+        }
+        bool startDelayDone = (now - demandSinceMs) >= PUMP_START_DELAY_MS;
+        bool restedEnough   = (now - lastPumpOffMs) >= MIN_OFF_MS;
+        if (startDelayDone && restedEnough) {
+          pumpOn(now);
+        }
+      } else {
+        demandActive = false;
+      }
+      break;
+
+    case PUMP_RUNNING:
+      if (demand) {
+        demandLostActive = false;
+      } else if (!demandLostActive) {
+        demandLostActive = true;
+        demandLostMs     = now;
+      }
+
+      if ((now - pumpOnMs) >= MAX_RUN_MS) {
+        Serial.println("!!! Max run time reached - pump locked out (tank empty or valve stuck?)");
+        lockoutUntilMs = now + LOCKOUT_MS;
+        pumpOff(now, PUMP_LOCKOUT);
+      } else if (demandLostActive && (now - demandLostMs) >= PUMP_STOP_DELAY_MS) {
+        pumpOff(now, PUMP_IDLE);
+      }
+      break;
+
+    case PUMP_LOCKOUT:
+      if ((int32_t)(now - lockoutUntilMs) >= 0) {
+        Serial.println("Lockout finished");
+        pumpState = PUMP_IDLE;
+      }
+      break;
+  }
+}
+
+// =====================================================================
+//  Status print
+// =====================================================================
+void printStatus() {
+  uint32_t now = millis();
+  if (now - lastStatusMs < STATUS_PRINT_MS) return;
+  lastStatusMs = now;
+
+  Serial.print("Pump: ");
+  Serial.print(pumpState == PUMP_RUNNING ? "ON" : (pumpState == PUMP_LOCKOUT ? "LOCKOUT" : "off"));
+  Serial.print(" | ");
+
+  portENTER_CRITICAL(&boxMux);
+  for (uint8_t i = 1; i <= MAX_BOXES; i++) {
+    Serial.print("Box");
+    Serial.print(i);
+    Serial.print(": ");
+    if (!boxes[i].seen) {
+      Serial.print("--");
+    } else {
+      uint32_t age = (now - boxes[i].lastSeenMs) / 1000;
+      Serial.print(boxes[i].dry ? "DRY" : "ok");
+      if (boxes[i].moisture <= 100) {
+        Serial.print(" ");
+        Serial.print(boxes[i].moisture);
+        Serial.print("%");
+      }
+      Serial.print(" (");
+      Serial.print(age);
+      Serial.print("s ago)");
+    }
+    Serial.print("  ");
+  }
+  portEXIT_CRITICAL(&boxMux);
+  Serial.println();
+}
+
+// =====================================================================
+//  Arduino entry points
+// =====================================================================
+void setup() {
+  // Pump OFF first, before anything else.
+  pinMode(PUMP_PIN, OUTPUT);
+  digitalWrite(PUMP_PIN, LOW);
+
+  Serial.begin(115200);
+  delay(300);
+  Serial.println("\nWattree main unit starting...");
+
+#if ENABLE_TEST_BUTTON
+  pinMode(TEST_BUTTON_PIN, INPUT_PULLUP);
+#endif
+
+#if ENABLE_BLE
+  BLEDevice::init("Wattree-Main");
+  pBLEScan = BLEDevice::getScan();
+  pBLEScan->setAdvertisedDeviceCallbacks(&scanCallbacks, true);  // true = also report repeat packets
+  pBLEScan->setActiveScan(false);   // passive scan is enough, the data is in the main packet
+  pBLEScan->setInterval(100);
+  pBLEScan->setWindow(99);
+  Serial.println("Bluetooth scanning for plant boxes...");
+#else
+  Serial.println("Bluetooth disabled (ENABLE_BLE = 0)");
+#endif
+}
+
+void loop() {
+#if ENABLE_BLE
+  pBLEScan->start(1, false);   // listen for 1 second
+  pBLEScan->clearResults();    // free memory
+#else
+  delay(100);
+#endif
+
+#if ENABLE_TEST_BUTTON
+  readTestButton();
+#endif
+
+  updatePump();
+  printStatus();
+}
